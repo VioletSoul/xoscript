@@ -58,10 +58,11 @@ ctr_object* ctr_array_min(ctr_object* myself, ctr_argument* argumentList) {
 	double v = 0;
 	ctr_object* el;
 	size_t i = 0;
-	for(i = 0; i < myself->value.avalue->head; i++) {
+	/* from tail: after shift the elements before tail are no longer in the list */
+	for(i = myself->value.avalue->tail; i < myself->value.avalue->head; i++) {
 		el = *(myself->value.avalue->elements + i);
 		v = ctr_internal_cast2number(el)->value.nvalue;
-		if (i == 0 || v < min) {
+		if (i == myself->value.avalue->tail || v < min) {
 			min = v;
 		}
 	}
@@ -79,10 +80,10 @@ ctr_object* ctr_array_max(ctr_object* myself, ctr_argument* argumentList) {
 	double v = 0;
 	ctr_object* el;
 	size_t i = 0;
-	for(i = 0; i < myself->value.avalue->head; i++) {
+	for(i = myself->value.avalue->tail; i < myself->value.avalue->head; i++) {
 		el = *(myself->value.avalue->elements + i);
 		v = ctr_internal_cast2number(el)->value.nvalue;
-		if (i == 0 || max < v) {
+		if (i == myself->value.avalue->tail || max < v) {
 			max = v;
 		}
 	}
@@ -171,6 +172,7 @@ ctr_object* ctr_array_join(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_size i;
 	char* result = NULL;
 	ctr_size len = 0;
+	ctr_size cap = 0;
 	ctr_size pos;
 	ctr_object* o;
 	ctr_object* str;
@@ -185,10 +187,15 @@ ctr_object* ctr_array_join(ctr_object* myself, ctr_argument* argumentList) {
 		pos = len;
 		if (i == myself->value.avalue->tail) {
 			len = str->value.svalue->vlen;
-			result = ctr_heap_allocate(sizeof(char)*len);
+			cap = len < 64 ? 64 : len;
+			result = ctr_heap_allocate(cap);
 		} else {
 			len += str->value.svalue->vlen + glen;
-			result = ctr_heap_reallocate(result, sizeof(char)*len );
+			if (len > cap) {
+				/* grow geometrically, an exact realloc per element is O(n^2) */
+				cap = (len > cap * 2) ? len : cap * 2;
+				result = ctr_heap_reallocate(result, cap);
+			}
 			memcpy(result+pos, glue->value.svalue->value, glen);
 			pos += glen;
 		}
@@ -208,15 +215,18 @@ ctr_object* ctr_array_join(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_array_get(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_object* getIndex = argumentList->object;
-	int i;
+	ctr_size i;
 	if (getIndex->info.type != CTR_OBJECT_TYPE_OTNUMBER) {
 		CtrStdFlow = ctr_error( CTR_ERR_EXP_NUM, 0 );
 		return CtrStdNil;
 	}
-	i = (int) getIndex->value.nvalue - 0;
-	if (myself->value.avalue->head <= (i + myself->value.avalue->tail) || i < 0) {
+	/* check the range on the number itself, (int) of a large number is
+	 * undefined; fractions are truncated (like before), NaN gives nil */
+	ctr_number n = getIndex->value.nvalue;
+	if (!(n > -1) || n >= (ctr_number) (myself->value.avalue->head - myself->value.avalue->tail)) {
 		return CtrStdNil;
 	}
+	i = (ctr_size) n;
 	ctr_object* q =  *(myself->value.avalue->elements + myself->value.avalue->tail + i);
 	return q;
 }
@@ -284,7 +294,7 @@ ctr_object* ctr_array_put(ctr_object* myself, ctr_argument* argumentList) {
 	}
 	head = (ctr_size) myself->value.avalue->head;
 	tail = (ctr_size) myself->value.avalue->tail;
-	putIndexNumber = (ctr_size) putIndex->value.nvalue;
+	putIndexNumber = (ctr_size) putIndex->value.nvalue + tail;
 	if (head <= putIndexNumber) {
 		ctr_size j;
 		for(j = head; j <= putIndexNumber; j++) {
@@ -295,13 +305,6 @@ ctr_object* ctr_array_put(ctr_object* myself, ctr_argument* argumentList) {
 			ctr_heap_free( argument );
 		}
 		myself->value.avalue->head = putIndexNumber + 1;
-	}
-	if (putIndexNumber < tail) {
-		ctr_size j;
-		for(j = tail; j > putIndexNumber; j--) {
-			*(myself->value.avalue->elements + j) = CtrStdNil;
-		}
-		myself->value.avalue->tail = putIndexNumber;
 	}
 	*(myself->value.avalue->elements + putIndexNumber) = putValue;
 	return myself;
@@ -357,25 +360,26 @@ ctr_object* ctr_array_count(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_array_from_length(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_argument* pushArg;
-	ctr_argument* elnumArg;
-	ctr_object* elnum;
 	ctr_object* startElement = ctr_internal_cast2number(argumentList->object);
 	//order is important, cast2number may trigger gc, so convert early!
-	int start = (int) startElement->value.nvalue;
+	ctr_number start = startElement->value.nvalue;
 	ctr_object* count = ctr_internal_cast2number(argumentList->next->object);
-	int len = (int) count->value.nvalue;
-	int i = 0;
+	ctr_number len = count->value.nvalue;
+	ctr_size i;
 	ctr_object* newArray = ctr_array_new(CtrStdArray, NULL);
-	for(i = start; i < start + len; i++) {
-		pushArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
-		elnumArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
-		elnum = ctr_build_number_from_float((ctr_number) i);
-		elnumArg->object = elnum;
-		pushArg->object = ctr_array_get(myself, elnumArg);
+	/* limit to the list (like String from:length:): padding with None up to
+	 * any length could make the process run out of memory; NaN gives 0 */
+	ctr_number total = (ctr_number) (myself->value.avalue->head - myself->value.avalue->tail);
+	if (!(start > 0)) start = 0;
+	if (start > total) start = total;
+	if (!(len > 0)) return newArray;
+	if (len > total - start) len = total - start;
+	pushArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
+	for(i = (ctr_size) start; i < (ctr_size) (start + len); i++) {
+		pushArg->object = *(myself->value.avalue->elements + myself->value.avalue->tail + i);
 		ctr_array_push(newArray, pushArg);
-		ctr_heap_free( elnumArg );
-		ctr_heap_free( pushArg );
 	}
+	ctr_heap_free( pushArg );
 	return newArray;
 }
 
@@ -440,23 +444,15 @@ ctr_object* ctr_array_add(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_size i;
 	for(i = myself->value.avalue->tail; i<myself->value.avalue->head; i++) {
 		ctr_argument* pushArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
-		ctr_argument* elnumArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
-		ctr_object* elnum = ctr_build_number_from_float((ctr_number) i);
-		elnumArg->object = elnum;
-		pushArg->object = ctr_array_get(myself, elnumArg);
+		pushArg->object = *(myself->value.avalue->elements + i);
 		ctr_array_push(newArray, pushArg);
-		ctr_heap_free( elnumArg );
 		ctr_heap_free( pushArg );
 	}
 	if (otherArray->info.type == CTR_OBJECT_TYPE_OTARRAY) {
 		for(i = otherArray->value.avalue->tail; i<otherArray->value.avalue->head; i++) {
 			ctr_argument* pushArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
-			ctr_argument* elnumArg = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
-			ctr_object* elnum = ctr_build_number_from_float((ctr_number) i);
-			elnumArg->object = elnum;
-			pushArg->object = ctr_array_get(otherArray, elnumArg);
+			pushArg->object = *(otherArray->value.avalue->elements + i);
 			ctr_array_push(newArray, pushArg);
-			ctr_heap_free( elnumArg );
 			ctr_heap_free( pushArg );
 		}
 	}
@@ -479,7 +475,7 @@ ctr_object* ctr_array_combine(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_argument* value = ctr_heap_allocate( sizeof( ctr_argument ) );
 	ctr_argument* index = ctr_heap_allocate( sizeof( ctr_argument ) );
 	for(i = myself->value.avalue->tail; i<myself->value.avalue->head; i++) {
-			index->object = ctr_build_number_from_float((ctr_number) i + 0);
+			index->object = ctr_build_number_from_float((ctr_number) (i - myself->value.avalue->tail));
 			key->object = ctr_array_get( myself, index );
 			value->object = ctr_array_get( argumentList->object, index );
 			if (value->object == CtrStdNil) continue;
@@ -502,14 +498,11 @@ ctr_object* ctr_array_copy(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_size i = 0;
 	ctr_object* copy = ctr_array_new( CtrStdArray, argumentList );
 	ctr_argument* arg = ctr_heap_allocate(sizeof(ctr_argument));
-	ctr_argument* index   = ctr_heap_allocate( sizeof( ctr_argument ) );
 	for(i = myself->value.avalue->tail; i<myself->value.avalue->head; i++) {
-		index->object = ctr_build_number_from_float((ctr_number) i + 0 );
-		arg->object = ctr_array_get( myself, index );
+		arg->object = *(myself->value.avalue->elements + i);
 		ctr_array_push( copy, arg );
 	}
 	ctr_heap_free( arg );
-	ctr_heap_free( index );
 	return copy;
 }
 
@@ -539,12 +532,19 @@ int ctr_sort_cmp(const void * a, const void * b) {
 	numResult = ctr_internal_cast2number(result);
 	ctr_heap_free( arg1 );
 	ctr_heap_free( arg2 );
-	return (int) numResult->value.nvalue;
+	/* normalise to -1/0/1, a cast to int would turn differences below 1 into 0 (equal) */
+	double v = numResult->value.nvalue;
+	return (v > 0) - (v < 0);
 }
 
 /**
  * @def
  * [ List ] sort: [ Block ]
+ *
+ * The block receives two elements a and b and must return a number:
+ * negative if a comes before b, 0 if equal, positive if a comes after b,
+ * for instance { :a :b <- a - b. }. A block that returns a boolean
+ * (like a > b) does not meet this contract, the order is then undefined.
  *
  * @test520
  */
@@ -554,9 +554,18 @@ ctr_object* ctr_array_sort(ctr_object* myself, ctr_argument* argumentList) {
 		CtrStdFlow = ctr_error( CTR_ERR_EXP_BLK, 0 );
 		return myself;
 	}
+	/* @todo replace qsort by an embedded sort (bubble sort), so the outcome
+	 * (and the number of block calls) is the same on every platform; then
+	 * also describe the block contract (return a number, like a - b) in the
+	 * manual, it is not documented there yet */
+	/* save the globals, a sort: inside the sort block would overwrite them */
+	ctr_object* prev_sorter = temp_sorter;
+	ctr_object* prev_self = temp_self;
 	temp_sorter = sorter;
 	temp_self = myself;
 	qsort((myself->value.avalue->elements+myself->value.avalue->tail), myself->value.avalue->head-myself->value.avalue->tail, sizeof(ctr_object*), ctr_sort_cmp);
+	temp_sorter = prev_sorter;
+	temp_self = prev_self;
 	return myself;
 }
 
@@ -573,6 +582,7 @@ ctr_object* ctr_array_to_string( ctr_object* myself, ctr_argument* argumentList 
 	static uint8_t call_depth = 0;
 	call_depth++;
 	if (call_depth>99) {
+		call_depth--;
 		CtrStdFlow = ctr_error( CTR_ERR_NESTING, 0 );
 		return ctr_build_empty_string();
 	}
@@ -640,7 +650,7 @@ ctr_object* ctr_array_index_of( ctr_object* myself, ctr_argument* argumentList )
 	for(i = myself->value.avalue->tail; i < myself->value.avalue->head; i++) {
 		element = ctr_internal_cast2string( (ctr_object*) *(myself->value.avalue->elements + i) );
 		if (CTR_STRINGOBJ_EQUAL(element, needle)) {
-			found = i;
+			found = i - myself->value.avalue->tail; /* position relative to tail, like position: */
 			break;
 		}
 	}
@@ -903,6 +913,7 @@ ctr_object* ctr_map_to_string( ctr_object* myself, ctr_argument* argumentList) {
 	static uint8_t call_depth = 0;
 	call_depth++;
 	if (call_depth>99) {
+		call_depth--;
 		CtrStdFlow = ctr_error( CTR_ERR_NESTING, 0 );
 		return ctr_build_empty_string();
 	}

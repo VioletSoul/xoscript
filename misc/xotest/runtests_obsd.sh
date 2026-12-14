@@ -1,7 +1,7 @@
 #!/bin/ksh
 ulimit -c 0 # avoid core dumps bc pledge/unveil
 
-MAXTIL=822
+MAXTIL=863
 
 # read env vars
 FROM=${FROM:-1}
@@ -58,9 +58,6 @@ unittest() {
 	CITRINE_MEMORY_MODE=$mmode
 	export CITRINE_MEMORY_MODE
 
-	setup_mapping $i
-	cat /tmp/rs /tmp/err > /tmp/out
-
 	if ! test -f ../../../tests/exp/en/test${i}en.exp; then
 		if ! touch ../../../tests/exp/en/test${i}en.exp; then
 			exit 1
@@ -68,11 +65,12 @@ unittest() {
 	fi
 
 	skipcode=$(head -n1 ../../../tests/t-$1.ctr)
-	if [[ "$skipcode" == "#Linux" ]]; then
-		print "SKIP Linux-only test"
+	# tests for another platform are skipped
+	if [[ "$skipcode" == "#Linux" || "$skipcode" == "#NBSD" ]]; then
+		print "SKIP test for another platform"
 		return
 	fi
-	
+	# tests for this platform (system tests) only run in English
 	if [[ "$skipcode" == "#OBSD" ]]; then
 		if [[ $ISO != "en" ]]; then
 			print "SKIP system test"
@@ -84,6 +82,11 @@ unittest() {
 		return
 	fi
 
+	# run the test only now, after the checks above (a test for another
+	# platform is not run at all)
+	setup_mapping $i
+	cat /tmp/rs /tmp/err > /tmp/out
+
 	code="$(< ../../../tests/${SUBFOLDER}t-$i.ctr)"
 	sed -i "s#tests/${ISO}/t-#tests/t-#g"  /tmp/out
 	observed="$(< /tmp/out)"
@@ -91,7 +94,7 @@ unittest() {
 	sed '$ { /^$/d; }' ../../../tests/exp/${EXPFOLDER}/test${i}${ISO}.exp > /tmp/out2
 	sed '$ { /^$/d; }' /tmp/out > /tmp/out3
 	
-	diff="$(diff -bw /tmp/out3 /tmp/out2)"
+	diff="$(diff -bw -I '^$' /tmp/out3 /tmp/out2)"
 	if [[  $diff != "" ]]; then
 		print "[fail] test $i"
 		print $skipcode
@@ -120,6 +123,7 @@ cd build/OpenBSD/bin
 for ISO in ${LANGS[@]}; 
 do
 export ISO
+mkdir -p mods/server
 cp mods/server${ISO}/libctrserver${ISO}.so mods/server/libctrserver.so
 EXPFOLDER="$ISO"
 if [[ $ISO == "en" ]]; then

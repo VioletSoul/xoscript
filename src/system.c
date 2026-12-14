@@ -18,6 +18,9 @@ void ctr_internal_destructor_clock(ctr_resource* rs) {
 /**
  * GarbageCollector Marker
  */
+/* note: marking is recursive and has no depth limit (by choice), a very deeply
+ * nested structure (like 300000 nested lists) overflows the stack when the GC
+ * runs; building such data is the responsibility of the developer */
 void ctr_gc_mark(ctr_object* object) {
 	ctr_object* el;
 	ctr_mapitem* item;
@@ -335,6 +338,10 @@ ctr_object* ctr_program_shell(ctr_object* myself, ctr_argument* argumentList) {
 	newArgumentList = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
 	if ( !( stream = popen( comString, "r" ) ) ) {
 		CtrStdFlow = ctr_error( CTR_ERR_EXEC, 0 );
+		ctr_heap_free( outputBuffer );
+		ctr_heap_free( newArgumentList );
+		ctr_heap_free( comString );
+		return CtrStdNil;
 	}
 	outputString = ctr_build_empty_string();
 	while ( fgets( outputBuffer, 512, stream ) ) {
@@ -555,6 +562,10 @@ ctr_object* ctr_program_platform(ctr_object* myself, ctr_argument* argumentList)
 	#define PLATFORM_NAME "obsd"
 	#endif
 
+	#ifdef NetBSD
+	#define PLATFORM_NAME "nbsd"
+	#endif
+
 	return ctr_build_string_from_cstring(PLATFORM_NAME);
 }
 
@@ -749,6 +760,7 @@ ctr_object* ctr_program_waitforpassword(ctr_object* myself, ctr_argument* argume
 	tcsetattr( STDIN_FILENO, TCSANOW, &newt);
 	buff = ctr_heap_allocate(page * sizeof(char));
 	while ((c = getchar()) != '\n') {
+		if (c == EOF) break; /* closed or empty stdin: stop, do not grow forever */
 		buff[bytes] = c;
 		bytes++;
 		if (bytes >= page) {
@@ -833,6 +845,12 @@ ctr_object* ctr_program_err(ctr_object* myself, ctr_argument* argumentList) {
  * @test633
  */
 ctr_object* ctr_program_version_set(ctr_object* myself, ctr_argument* argumentList) {
+	/* only a Moment: anything else was read as a Moment and crashed */
+	ctr_object* other = argumentList->object;
+	if (other->info.type != CTR_OBJECT_TYPE_OTEX || !other->value.rvalue || other->value.rvalue->type != CTR_OBJECT_RESOURCE_TIME) {
+		ctr_error_text("Version must be a Moment.");
+		return CtrStdNil;
+	}
 	time_t stamp = ctr_tonum( ctr_clock_time( argumentList->object, NULL ) );
 	CtrVersionTime = stamp;
 	// Select features based upon timestamp
@@ -873,7 +891,9 @@ ctr_object* ctr_program_feature_set(ctr_object* myself, ctr_argument* argumentLi
 	feature->info.sticky = sticky;
 	char* value = feature->value.svalue->value;
 	size_t vlen = feature->value.svalue->vlen;
-	if (memcmp("RECURSIVE_STRINTPOL", value, vlen)==0) {
+	/* compare the length too: a prefix (or an empty name) matched, and a longer
+	 * name made memcmp read past the end of the literal */
+	if (vlen == strlen("RECURSIVE_STRINTPOL") && memcmp("RECURSIVE_STRINTPOL", value, vlen)==0) {
 		CtrFeatureFlagRecursiveStrIntPol = (enabled == CtrStdBoolTrue);
 		return myself;
 	}
@@ -891,7 +911,9 @@ ctr_object* ctr_program_feature(ctr_object* myself, ctr_argument* argumentList) 
 	ctr_object* feature = ctr_internal_cast2string(argumentList->object);
 	char* value = feature->value.svalue->value;
 	size_t vlen = feature->value.svalue->vlen;
-	if (memcmp("RECURSIVE_STRINTPOL", value, vlen)==0) {
+	/* compare the length too: a prefix (or an empty name) matched, and a longer
+	 * name made memcmp read past the end of the literal */
+	if (vlen == strlen("RECURSIVE_STRINTPOL") && memcmp("RECURSIVE_STRINTPOL", value, vlen)==0) {
 		return ctr_build_bool(CtrFeatureFlagRecursiveStrIntPol);
 	}
 	ctr_error("Unknown feature.", 0);
@@ -911,6 +933,7 @@ double ctr_internal_versiontime(void) {
  */
 ctr_object* ctr_clock_wait(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_object* arg = ctr_internal_cast2number(argumentList->object);
+	/* limitation: a negative number becomes a huge unsigned value for sleep */
 	int n = (int) arg->value.nvalue;
 	sleep(n);
 	return myself;
@@ -985,12 +1008,22 @@ ctr_object* ctr_clock_set_time( ctr_object* myself, ctr_argument* argumentList, 
 			ctr_internal_object_find_property( myself, ctr_build_string_from_cstring(CTR_DICT_ZONE), CTR_CATEGORY_PRIVATE_PROPERTY )
 		)
 	);
+	/* limit the values: they go into the int fields of struct tm, a huge
+	 * number overflowed and gave a nonsense date (year 1-9999) */
+	ctr_number v = ctr_tonum(argumentList->object);
+	ctr_number lo = (part == 'Y') ? 1 : -100000;
+	ctr_number hi = (part == 'Y') ? 9999 : 100000;
+	if (!(v >= lo && v <= hi)) {
+		ctr_heap_free( zone );
+		CtrStdFlow = ctr_error( "Value out of range for Moment.", 0 );
+		return myself;
+	}
 	setenv( "TZ", zone, 1 );
 	tzset();
 	date = localtime( &timeStamp );
 	switch( part ) {
 		case 'Y':
-			date->tm_year = ctr_tonum(argumentList->object) - 1900;
+			date->tm_year = v - 1900;
 			date->tm_mon = 0;
 			date->tm_mday = 1;
 			date->tm_hour = 0;
@@ -998,29 +1031,29 @@ ctr_object* ctr_clock_set_time( ctr_object* myself, ctr_argument* argumentList, 
 			date->tm_sec = 0;
 			break;
 		case 'm':
-			date->tm_mon = ctr_tonum(argumentList->object) - 1;
+			date->tm_mon = v - 1;
 			date->tm_mday = 1;
 			date->tm_hour = 0;
 			date->tm_min = 0;
 			date->tm_sec = 0;
 			break;
 		case 'd':
-			date->tm_mday = ctr_tonum(argumentList->object);
+			date->tm_mday = v;
 			date->tm_hour = 0;
 			date->tm_min = 0;
 			date->tm_sec = 0;
 			break;
 		case 'H':
-			date->tm_hour = ctr_tonum(argumentList->object);
+			date->tm_hour = v;
 			date->tm_min = 0;
 			date->tm_sec = 0;
 			break;
 		case 'i':
-			date->tm_min = ctr_tonum(argumentList->object);
+			date->tm_min = v;
 			date->tm_sec = 0;
 			break;
 		case 's':
-			date->tm_sec = ctr_tonum(argumentList->object);
+			date->tm_sec = v;
 			break;
 	}
 	date->tm_isdst = -1;
@@ -1256,6 +1289,11 @@ ctr_object* ctr_clock_copy( ctr_object* myself, ctr_argument* argumentList ) {
  * @test588
  */
 ctr_object* ctr_clock_equals( ctr_object* myself, ctr_argument* argumentList ) {
+	/* only another Moment can be equal: anything else was read as a Moment */
+	ctr_object* other = argumentList->object;
+	if (other->info.type != CTR_OBJECT_TYPE_OTEX || !other->value.rvalue || other->value.rvalue->type != CTR_OBJECT_RESOURCE_TIME) {
+		return CtrStdBoolFalse;
+	}
 	ctr_object* mytime = ctr_clock_time( myself, NULL );
 	ctr_object* myzone = ctr_clock_get_zone( myself, NULL );
 	ctr_object* othertime = ctr_clock_time( argumentList->object, NULL );
@@ -1371,7 +1409,8 @@ ctr_object* ctr_clock_to_iso_string( ctr_object* myself, ctr_argument* argumentL
  * @test592
  */
 ctr_object* ctr_clock_to_number( ctr_object* myself, ctr_argument* argumentList ) {
-	return ctr_send_message( myself, "time", strlen("time"), argumentList );
+	/* the localized message name: a hardcoded "time" only worked in English */
+	return ctr_send_message( myself, CTR_DICT_TIME, strlen(CTR_DICT_TIME), argumentList );
 }
 
 /**
@@ -1382,8 +1421,13 @@ void ctr_clock_init( ctr_object* clock ) {
 	ctr_clock* clock_res = ctr_heap_allocate(sizeof(ctr_clock));
 	setenv( "TZ", CTR_STDTIMEZONE, 1 );
 	tzset();
-	clock_res->time = time(NULL);
-	if (clock_res->time == -1) {
+	/* clock_gettime instead of time(): on Linux time() reads a coarse clock
+	 * that can lag ~10 ms, so a Moment made 1 second after another could
+	 * show the same second (test 79 failed now and then) */
+	struct timespec now;
+	if (clock_gettime(CLOCK_REALTIME, &now) == 0) {
+		clock_res->time = now.tv_sec;
+	} else {
 		//failure to set, results in 0
 		clock_res->time = 0;
 	}
@@ -1421,6 +1465,8 @@ ctr_object* ctr_clock_change( ctr_object* myself, ctr_argument* argumentList, ui
 	);
 	setenv( "TZ", zone, 1 );
 	date = localtime( &time );
+	/* limitation: the number is added to an int field of struct tm, a huge
+	 * number overflows and gives a nonsense date */
 	if ( CTR_STRINGOBJ_CSTRING_EQUAL( qual, CTR_DICT_HOUR )) {
 		date->tm_hour += number;
 	} else if ( CTR_STRINGOBJ_CSTRING_EQUAL( qual, CTR_DICT_MINUTE )) {
@@ -1501,7 +1547,8 @@ ctr_object* ctr_clock_from_iso( ctr_object* myself, ctr_argument* argumentList )
 	memset(&tm, 0, sizeof(tm));
 	int n = 0;
 	// strptime not part of standard c
-	n = sscanf(iso, "%d-%d-%d %d:%d:%d",
+	// field widths: a longer number would overflow the int (undefined)
+	n = sscanf(iso, "%5d-%5d-%5d %5d:%5d:%5d",
 		&tm.tm_year,
 		&tm.tm_mon,
 		&tm.tm_mday,
@@ -1511,6 +1558,10 @@ ctr_object* ctr_clock_from_iso( ctr_object* myself, ctr_argument* argumentList )
 	);
 	if (n != 6) {
 		ctr_error("Cannot parse date/time format", 0);
+		goto cleanup;
+	}
+	if (tm.tm_year < 1 || tm.tm_year > 9999) {
+		ctr_error("Value out of range for Moment.", 0);
 		goto cleanup;
 	}
 	// correct tm values year since 1900 and january = 0

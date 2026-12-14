@@ -2,7 +2,7 @@
 ulimit -S -c unlimited # allow core dumps (unlike on obsd!)
 
 FFITESTLIB=$(ldconfig -p | awk '$NF ~ /.*x86.*libc\.so/ {print $NF}') 
-MAXTIL=822
+MAXTIL=863
 FROM=${FROM:-1}
 TIL=${TIL:-$MAXTIL}
 export FFITESTLIB
@@ -38,7 +38,7 @@ export EXTRACFLAGS
 make clean
 PACKAGE="server" NAME="server${ISO}" make plugin-clean
 make
-PACKAGE="server" NAME="server${ISO}" plugin
+PACKAGE="server" NAME="server${ISO}" make plugin
 cp build/Linux/bin/xo build/Linux/bin/xo${ISO}
 done
 fi
@@ -51,9 +51,6 @@ unittest() {
 	CITRINE_MEMORY_MODE=$mmode
 	export CITRINE_MEMORY_MODE
 
-	setup_mapping $i
-	cat /tmp/rs /tmp/err > /tmp/out
-
 	if ! test -f ../../../tests/exp/en/test${i}en.exp; then
 		if ! touch ../../../tests/exp/en/test${i}en.exp; then
 			exit 1
@@ -61,12 +58,13 @@ unittest() {
 	fi
 
 	skipcode=$(head -n1 ../../../tests/t-$1.ctr)
-	if [[ "$skipcode" == "#OBSD" ]]; then
-		echo "SKIP OBSD-only test"
+	# tests for another platform are skipped
+	if [[ "$skipcode" == "#OBSD" || "$skipcode" == "#NBSD" ]]; then
+		echo "SKIP test for another platform"
 		return
 	fi
-	
-	if [[ "$skipcode" == "#inux" ]]; then
+	# tests for this platform (system tests) only run in English
+	if [[ "$skipcode" == "#Linux" ]]; then
 		if [[ $ISO != "en" ]]; then
 			echo "SKIP system test"
 			return
@@ -77,6 +75,11 @@ unittest() {
 		return
 	fi
 
+	# run the test only now, after the checks above (a test for another
+	# platform is not run at all)
+	setup_mapping $i
+	cat /tmp/rs /tmp/err > /tmp/out
+
 	code="$(< ../../../tests/${SUBFOLDER}t-$i.ctr)"
 	sed -i "s#tests/${ISO}/t-#tests/t-#g"  /tmp/out
 	observed="$(< /tmp/out)"
@@ -84,7 +87,7 @@ unittest() {
 	sed '$ { /^$/d; }' ../../../tests/exp/${EXPFOLDER}/test${i}${ISO}.exp > /tmp/out2
 	sed '$ { /^$/d; }' /tmp/out > /tmp/out3
 	
-	diff="$(diff -bw /tmp/out3 /tmp/out2)"
+	diff="$(diff -bwB /tmp/out3 /tmp/out2)"
 	if [[  $diff != "" ]]; then
 		echo "[fail] test $i"
 		echo $skipcode
@@ -114,6 +117,7 @@ pushd build/Linux/bin
 for ISO in ${LANGS[@]};
 do
 export ISO
+mkdir -p mods/server
 cp mods/server${ISO}/libctrserver${ISO}.so mods/server/libctrserver.so
 EXPFOLDER="$ISO"
 if [[ $ISO == "en" ]]; then

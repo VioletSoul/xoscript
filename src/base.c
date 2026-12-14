@@ -328,9 +328,19 @@ ctr_object* ctr_object_message( ctr_object* myself, ctr_argument* argumentList )
 	int sticky = message->info.sticky;
 	message->info.sticky = 1;
 	ctr_size length = (int) ctr_array_count( arr,  NULL )->value.nvalue;
+	ctr_size listlength = length;
 	ctr_size i = 0;
+	/* like the walker: at least one argument for every keyword part (a colon)
+	 * of the message, missing ones are None; a native method reads them all,
+	 * with a short list it read a NULL object or a NULL next pointer */
+	ctr_size parts = 0;
+	for ( i = 0; i < message->value.svalue->vlen; i++ ) {
+		if ( message->value.svalue->value[i] == ':' ) parts++;
+	}
+	if ( length < parts ) length = parts;
 	ctr_argument* args = ctr_heap_allocate( sizeof( ctr_argument ) );
 	ctr_argument* cur  = args;
+	args->object = CtrStdNil;
 	for ( i = 0; i < length; i ++ ) {
 		ctr_argument* index = ctr_heap_allocate( sizeof( ctr_argument ) );
 		if ( i > 0 ) {
@@ -338,7 +348,7 @@ ctr_object* ctr_object_message( ctr_object* myself, ctr_argument* argumentList )
 			cur = cur->next;
 		}
 		index->object = ctr_build_number_from_float( (double) i );
-		cur->object = ctr_array_get( arr, index );
+		cur->object = ( i < listlength ) ? ctr_array_get( arr, index ) : CtrStdNil;
 		ctr_heap_free( index );
 	}
 	if ( i > 0 ) {
@@ -379,6 +389,8 @@ ctr_object* ctr_object_on_do(ctr_object* myself, ctr_argument* argumentList) {
 	}
 	nextArgument = argumentList->next;
 	methodBlock = nextArgument->object;
+	/* limitation: selfbind is set before the type check, a non-block argument
+	 * gets the flag too (harmless: only blocks use it) */
 	methodBlock->info.selfbind = 1;
 	if (methodBlock->info.type != CTR_OBJECT_TYPE_OTBLOCK) {
 		CtrStdFlow = ctr_error( CTR_ERR_EXP_BLK, 0 );
@@ -537,7 +549,7 @@ ctr_object* ctr_bool_if_true(ctr_object* myself, ctr_argument* argumentList) {
 	if (myself->value.bvalue) {
 		ctr_object* codeBlock = argumentList->object;
 		if (codeBlock->info.type != CTR_OBJECT_TYPE_OTBLOCK) {
-			CtrStdFlow = ctr_error( CTR_ERR_DIVZERO, 0 );
+			CtrStdFlow = ctr_error( CTR_ERR_EXP_BLK, 0 ); /* was DIVZERO: a wrong message */
 			return myself;
 		}
 		ctr_argument* arguments = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
@@ -563,7 +575,7 @@ ctr_object* ctr_bool_if_false(ctr_object* myself, ctr_argument* argumentList) {
 	if (!myself->value.bvalue) {
 		ctr_object* codeBlock = argumentList->object;
 		if (codeBlock->info.type != CTR_OBJECT_TYPE_OTBLOCK) {
-			CtrStdFlow = ctr_error( CTR_ERR_DIVZERO, 0 );
+			CtrStdFlow = ctr_error( CTR_ERR_EXP_BLK, 0 ); /* was DIVZERO: a wrong message */
 			return myself;
 		}
 		ctr_argument* arguments = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
@@ -822,11 +834,16 @@ ctr_object* ctr_number_between(ctr_object* myself, ctr_argument* argumentList) {
 	if ( lower_bound == upper_bound ) {
 		return ctr_build_number_from_float( lower_bound );
 	}
-	upper_bound_from_zero = (uint64_t) abs( (int)upper_bound - (int)lower_bound );
-	int64_t result = ctr_internal_secure_random_uint64_uniform(upper_bound_from_zero);
-	return ctr_build_number_from_float(
-		(ctr_number) ( result + (int64_t) lower_bound )
-	);
+	/* compute the range in floating point: (int) casts overflowed for bounds
+	 * beyond 2^31 and gave numbers far outside the range; above 2^53 a number
+	 * is no longer exact, so such a range (and NaN/infinity) is refused */
+	if (!isfinite(lower_bound) || !isfinite(upper_bound) || (upper_bound - lower_bound) > 9007199254740992.0) {
+		CtrStdFlow = ctr_error( "Range too large.", 0 );
+		return CtrStdNil;
+	}
+	upper_bound_from_zero = (uint64_t) (upper_bound - lower_bound);
+	uint64_t result = ctr_internal_secure_random_uint64_uniform(upper_bound_from_zero);
+	return ctr_build_number_from_float( (ctr_number) result + lower_bound );
 }
 
 /**
@@ -836,7 +853,8 @@ ctr_object* ctr_number_between(ctr_object* myself, ctr_argument* argumentList) {
  * @test425
  */
 ctr_object* ctr_number_odd(ctr_object* myself, ctr_argument* argumentList) {
-	return ctr_build_bool((int)myself->value.nvalue % 2);
+	/* fmod: (int) of a number beyond 2^31 is undefined (5000000001 was even) */
+	return ctr_build_bool(fabs(fmod(trunc(myself->value.nvalue), 2)) == 1); /* fractions truncated like before: 3.5 is odd */
 }
 
 /**
@@ -846,7 +864,7 @@ ctr_object* ctr_number_odd(ctr_object* myself, ctr_argument* argumentList) {
  * @test426
  */
 ctr_object* ctr_number_even(ctr_object* myself, ctr_argument* argumentList) {
-	return ctr_build_bool(!((int)myself->value.nvalue % 2));
+	return ctr_build_bool(fmod(trunc(myself->value.nvalue), 2) == 0);
 }
 
 /**
@@ -943,10 +961,11 @@ ctr_object* ctr_block_times(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_object* indexNumber;
 	ctr_object* block = myself;
 	ctr_argument* arguments;
-	int t;
-	int i;
+	ctr_number t;
+	ctr_number i;
 	block->info.sticky = 1;
-	t = ctr_internal_cast2number(argumentList->object)->value.nvalue;
+	/* a double count: (int) of a huge number is undefined, NaN runs 0 times */
+	t = trunc(ctr_internal_cast2number(argumentList->object)->value.nvalue); /* like the int cast before: 2.5 runs 2 times */
 	arguments = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
 	for(i=0; i<t; i++) {
 		indexNumber = ctr_build_number_from_float((ctr_number) i);
@@ -1209,13 +1228,32 @@ ctr_object* ctr_number_log(ctr_object* myself, ctr_argument* argumentList) {
 }
 
 /**
+ * @internal
+ * Bit operations work on whole numbers within +/- 2^53 (exact in a double),
+ * as 64-bit integers; returns 0 and sets an error for anything else.
+ */
+static int ctr_internal_bit_operands(ctr_object* myself, ctr_argument* argumentList, int64_t* a, int64_t* b) {
+	ctr_number x = myself->value.nvalue;
+	ctr_number y = ctr_tonum(argumentList->object);
+	if (!(fabs(x) <= 9007199254740992.0) || !(fabs(y) <= 9007199254740992.0)) {
+		CtrStdFlow = ctr_error( "Number too large for bit operation.", 0 );
+		return 0;
+	}
+	*a = (int64_t) x;
+	*b = (int64_t) y;
+	return 1;
+}
+
+/**
  * @def
  * [ Number ] & [ Number ]
  *
  * @test453
  */
 ctr_object* ctr_number_bit_and(ctr_object* myself, ctr_argument* argumentList) {
-	return ctr_build_number_from_float((int)myself->value.nvalue & (int)ctr_tonum(argumentList->object));
+	int64_t a, b;
+	if (!ctr_internal_bit_operands(myself, argumentList, &a, &b)) return CtrStdNil;
+	return ctr_build_number_from_float((ctr_number) (a & b));
 }
 
 /**
@@ -1225,7 +1263,9 @@ ctr_object* ctr_number_bit_and(ctr_object* myself, ctr_argument* argumentList) {
  * @test454
  */
 ctr_object* ctr_number_bit_or(ctr_object* myself, ctr_argument* argumentList) {
-	return ctr_build_number_from_float((int)myself->value.nvalue | (int)ctr_tonum(argumentList->object));
+	int64_t a, b;
+	if (!ctr_internal_bit_operands(myself, argumentList, &a, &b)) return CtrStdNil;
+	return ctr_build_number_from_float((ctr_number) (a | b));
 }
 
 /**
@@ -1235,7 +1275,9 @@ ctr_object* ctr_number_bit_or(ctr_object* myself, ctr_argument* argumentList) {
  * @test455
  */
 ctr_object* ctr_number_bit_xor(ctr_object* myself, ctr_argument* argumentList) {
-	return ctr_build_number_from_float((int)myself->value.nvalue ^ (int)ctr_tonum(argumentList->object));
+	int64_t a, b;
+	if (!ctr_internal_bit_operands(myself, argumentList, &a, &b)) return CtrStdNil;
+	return ctr_build_number_from_float((ctr_number) (a ^ b));
 }
 
 ctr_object* ctr_internal_number_to_string(ctr_object* myself, ctr_argument* argumentList, char flat) {
@@ -1338,6 +1380,13 @@ ctr_object* ctr_build_empty_string(void) {
  *
  * @test460
  */
+/* note: evaluating untrusted input is the responsibility of the developer (by
+ * choice). The deserialization mode only blocks native methods (except a few
+ * like push and put:at:), it does not block:
+ * - assignments: input like  x := 1  overwrites variables and objects;
+ * - methods defined in the script (blocks): input like  Bank transfer  runs them;
+ * - very deeply nested input (like 100000 parentheses): the parser is recursive
+ *   without a depth limit, the stack overflows and the process crashes. */
 ctr_object* ctr_string_eval(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_tnode* parsedCode;
 	ctr_object* result;
@@ -1413,7 +1462,7 @@ ctr_object* ctr_string_bytes(ctr_object* myself, ctr_argument* argumentList) {
 }
 
 ctr_object* ctr_string_utf8san(ctr_object* myself, ctr_argument* argumentList) {
-	ctr_utf8sanitize_fast(myself->value.svalue->value, myself->value.svalue->vlen);
+	myself->value.svalue->vlen = ctr_utf8sanitize_fast(myself->value.svalue->value, myself->value.svalue->vlen);
 	return myself;
 }
 
@@ -1455,14 +1504,27 @@ ctr_object* ctr_string_append(ctr_object* myself, ctr_argument* argumentList) {
 	strObject = ctr_internal_cast2string(argumentList->object);
 	n1 = myself->value.svalue->vlen;
 	n2 = strObject->value.svalue->vlen;
-	if ( ( n1 + n2 ) == 0 ) return myself;
-	dest = ctr_heap_allocate( sizeof( char ) * ( n1 + n2 ) );
-	memcpy(dest, myself->value.svalue->value, n1);
-	memcpy(dest+n1, strObject->value.svalue->value, n2);
-	if ( n1 > 0 ) {
-		ctr_heap_free( myself->value.svalue->value );
+	if ( n2 == 0 ) return myself;
+	/* the size of the memory block is the capacity: append in place when it
+	 * fits, otherwise grow geometrically (an exact new block for every append
+	 * made building a string piece by piece O(n^2), like jsonify: or List string);
+	 * an empty string can have a static "" or NULL value, it gets a new block */
+	ctr_size cap = ( n1 > 0 ) ? ctr_heap_size( myself->value.svalue->value ) : 0;
+	if ( n1 + n2 <= cap ) {
+		memcpy(myself->value.svalue->value + n1, strObject->value.svalue->value, n2);
+	} else {
+		/* small strings (most of them, often temporary) stay exact, only from
+		 * 16 kB on grow geometrically: doubling every string used too much memory */
+		ctr_size newcap = n1 + n2;
+		if ( newcap >= 16384 && newcap < cap * 2 ) newcap = cap * 2;
+		dest = ctr_heap_allocate( sizeof( char ) * newcap );
+		memcpy(dest, myself->value.svalue->value, n1);
+		memcpy(dest+n1, strObject->value.svalue->value, n2);
+		if ( n1 > 0 ) {
+			ctr_heap_free( myself->value.svalue->value );
+		}
+		myself->value.svalue->value = dest;
 	}
-	myself->value.svalue->value = dest;
 	myself->value.svalue->vlen  = (n1 + n2);
 	return myself;
 }
@@ -1499,9 +1561,11 @@ ctr_object* ctr_string_to_code(ctr_object* myself, ctr_argument* argumentList) {
 		// escape of that quote, the string would end early and the rest of
 		// the value would be read as code when the string is evaluated
 		if (v[i] == '\\') *d++ = '\\';
+		
 		// a value ending in the first part of the opening quote would form a new
 		// opening quote with the closing quote, and the string would never end
-		if (i == vlen - 1 && v[i] == q1[0] && q1[1] == q2[0]) *d++ = '\\';
+		if ((size_t)(l1 - 1) == vlen - i && memcmp(v + i, q1, (size_t)(l1 - 1)) == 0) *d++ = '\\';
+
 		if (l1 > 0 && (size_t)l1 <= vlen - i &&
 			memcmp(v + i, q1, (size_t)l1) == 0) {
 			*d++ = '\\';
@@ -1583,7 +1647,7 @@ ctr_object* ctr_string_skip(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_argument* argument2;
 	ctr_object* result;
 	ctr_size textLength;
-	ctr_number a = argumentList->object->value.nvalue;
+	ctr_number a = ctr_internal_cast2number(argumentList->object)->value.nvalue;
 	if (myself->value.svalue->vlen < a) return ctr_build_empty_string();
 	argument1 = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
 	argument2 = (ctr_argument*) ctr_heap_allocate( sizeof( ctr_argument ) );
@@ -1605,10 +1669,12 @@ ctr_object* ctr_string_skip(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_string_at(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_object* fromPos = ctr_internal_cast2number(argumentList->object);
-	ctr_size a = (ctr_size) (fromPos->value.nvalue);
 	ctr_size textLength = ctr_getutf8len(myself->value.svalue->value, (ctr_size) myself->value.svalue->vlen);
-	if (a < 0) return CtrStdNil;
-	if (a >= textLength) return CtrStdNil;
+	/* check the range on the number itself (a negative, huge or NaN number does
+	 * not fit in ctr_size); fractions are truncated like before */
+	ctr_number n = fromPos->value.nvalue;
+	if (!(n > -1) || n >= (ctr_number) textLength) return CtrStdNil;
+	ctr_size a = (ctr_size) n;
 	long ua = getBytesUtf8(myself->value.svalue->value, 0, a);
 	long ub = getBytesUtf8(myself->value.svalue->value, ua, 1);
 	ctr_object* newString;
@@ -1651,7 +1717,7 @@ ctr_object* ctr_string_to_upper(ctr_object* myself, ctr_argument* argumentList) 
 	char* tstr = ctr_heap_allocate( len * sizeof( char ) );
 	ctr_size i=0;
 	for(i =0; i < len; i++) {
-		tstr[i] = toupper(str[i]);
+		tstr[i] = toupper((unsigned char)str[i]);
 	}
 	ctr_heap_free( myself->value.svalue->value );
 	myself->value.svalue->value = tstr;
@@ -1672,7 +1738,7 @@ ctr_object* ctr_string_to_lower(ctr_object* myself, ctr_argument* argumentList) 
 	char* tstr = ctr_heap_allocate( len * sizeof( char ) );
 	ctr_size i=0;
 	for(i =0; i < len; i++) {
-		tstr[i] = tolower(str[i]);
+		tstr[i] = tolower((unsigned char)str[i]);
 	}
 	ctr_heap_free( myself->value.svalue->value );
 	myself->value.svalue->value = tstr;
@@ -1696,6 +1762,7 @@ ctr_object* ctr_string_last_index_of(ctr_object* myself, ctr_argument* argumentL
 	if (p == NULL) return ctr_build_nil();
 	byte_index = (ctr_size) ( p - (myself->value.svalue->value) );
 	uchar_index = ctr_getutf8len(myself->value.svalue->value, byte_index);
+	/* limitation: (float) loses precision above 2^24 (about 16 million characters) */
 	return ctr_build_number_from_float((float) uchar_index);
 }
 
@@ -1719,6 +1786,7 @@ ctr_object* ctr_feature_string_fill_in(ctr_object* myself, ctr_argument* argumen
 	ctr_object* message = ctr_internal_cast2string( argumentList->object );
 	ctr_object* slot;
 
+	if ( message->value.svalue->vlen == 0 ) return myself; /* empty name: value[-1] on NULL */
 	if ( message->value.svalue->value[message->value.svalue->vlen - 1] == ctr_clex_param_prefix_char ) {
 		slot = ctr_build_string( message->value.svalue->value, message->value.svalue->vlen - 1);
 		slot->info.sticky = 1;
@@ -1753,6 +1821,11 @@ ctr_object* ctr_string_fill_in(ctr_object* myself, ctr_argument* argumentList) {
 	repl->info.sticky = 1;
 	ctr_object* slot;
 	// Clean the slot if needed
+	/* an empty name has nothing to fill in (it read value[-1] on a NULL value) */
+	if ( needle->value.svalue->vlen == 0 ) {
+		repl->info.sticky = sticky_repl;
+		return myself;
+	}
 	if ( needle->value.svalue->value[needle->value.svalue->vlen - 1] == ctr_clex_param_prefix_char ) {
 		slot = ctr_build_string( needle->value.svalue->value, needle->value.svalue->vlen - 1);
 	} else {
@@ -1843,14 +1916,19 @@ ctr_object* ctr_string_replace_with(ctr_object* myself, ctr_argument* argumentLi
 	}
 	dest = (char*) ctr_heap_allocate( dlen * sizeof( char ) );
 	odest = dest;
+	long cap = dlen;
 	while(1) {
 		p = ctr_internal_memmem(src, hlen, ndl, nlen, 0);
 		if (p == NULL) break;
 		d = (dest - odest);
 		if ((dlen - nlen + rlen)>dlen) {
 			dlen = (dlen - nlen + rlen);
-			odest = (char*) ctr_heap_reallocate(odest, dlen * sizeof(char) );
-			dest = (odest + d);
+			/* grow geometrically: a realloc for every replacement is O(n^2) */
+			if (dlen > cap) {
+				cap = (dlen > cap * 2) ? dlen : cap * 2;
+				odest = (char*) ctr_heap_reallocate(odest, cap * sizeof(char) );
+				dest = (odest + d);
+			}
 		} else {
 			dlen = (dlen - nlen + rlen);
 		}
@@ -1914,11 +1992,11 @@ ctr_object* ctr_string_trim(ctr_object* myself, ctr_argument* argumentList) {
 	char* tstr;
 	if (len == 0) return ctr_build_empty_string();
 	i = 0;
-	while(i < len && isspace(*(str+i))) i++;
+	while(i < len && isspace((unsigned char)*(str+i))) i++;
 	if (i == len) return ctr_build_empty_string();
 	begin = i;
 	i = len - 1;
-	while(i > begin && isspace(*(str+i))) i--;
+	while(i > begin && isspace((unsigned char)*(str+i))) i--;
 	end = i + 1;
 	tlen = (end - begin);
 	tstr = ctr_heap_allocate( tlen * sizeof( char ) );
@@ -1962,36 +2040,25 @@ ctr_object* ctr_string_split(ctr_object* myself, ctr_argument* argumentList) {
 	ctr_object* delimObject  = ctr_internal_cast2string(argumentList->object);
 	char* dstr = delimObject->value.svalue->value;
 	size_t dlen = delimObject->value.svalue->vlen;
-	ctr_argument* arg;
+	ctr_argument arg;
 	ctr_object* arr = ctr_array_new(CtrStdArray, NULL);
-	size_t i;
-	size_t j = 0;
-	size_t k = 0;
-	char* buffer = ctr_heap_allocate( sizeof(char)*len );
-	for(i=0; i<len; i++) {
-		buffer[j] = str[i];
-		if (dlen>0 && buffer[j]==dstr[k]) {
-			k++;
-			if (k>=dlen) {
-				arg = ctr_heap_allocate( sizeof( ctr_argument ) );
-				arg->object = ctr_build_string(buffer, j+1-dlen);
-				ctr_array_push(arr, arg);
-				ctr_heap_free( arg );
-				j=0;
-				k=0;
-			} else {
-				j++;
-			}
-		} else {
-			k = 0;
-			j++;
-		}
+	/* search with memmem: matching byte by byte missed a delimiter right after
+	 * a partial match (aab split: ab) */
+	char* p = str;
+	size_t rest = len;
+	char* q;
+	int sticky = delimObject->info.sticky;
+	delimObject->info.sticky = 1;
+	arg.next = NULL;
+	while (dlen > 0 && (q = ctr_internal_memmem(p, rest, dstr, dlen, 0)) != NULL) {
+		arg.object = ctr_build_string(p, q - p);
+		ctr_array_push(arr, &arg);
+		rest -= (q - p) + dlen;
+		p = q + dlen;
 	}
-	arg = ctr_heap_allocate( sizeof( ctr_argument ) );
-	arg->object = ctr_build_string(buffer, j);
-	ctr_array_push(arr, arg);
-	ctr_heap_free( arg );
-	ctr_heap_free( buffer );
+	arg.object = ctr_build_string(p, rest);
+	ctr_array_push(arr, &arg);
+	delimObject->info.sticky = sticky;
 	return arr;
 }
 
@@ -2029,7 +2096,7 @@ ctr_object* ctr_string_ord( ctr_object* myself, ctr_argument* argumentList ) {
 	size_t len = myself->value.svalue->vlen;
 	char*  str = myself->value.svalue->value;
 	if (len < 1) return CtrStdNil;
-	return ctr_build_number_from_float( (double) str[0] );
+	return ctr_build_number_from_float( (double) (unsigned char) str[0] );
 }
 
 /**
@@ -2050,11 +2117,16 @@ ctr_object* ctr_string_compare( ctr_object* myself, ctr_argument* argumentList )
 	} else {
 		maxlen = argumentList->object->value.svalue->vlen;
 	}
-	s = (ctr_number) strncmp(
+	/* memcmp (strncmp stopped at a NUL byte) on the shared part, then the
+	 * shorter string comes first: before, ab and abc counted as equal */
+	s = (maxlen > 0) ? memcmp(
 		myself->value.svalue->value,
-		ctr_internal_cast2string(argumentList->object)->value.svalue->value,
+		argumentList->object->value.svalue->value,
 		maxlen
-	);
+	) : 0;
+	if (s == 0 && myself->value.svalue->vlen != argumentList->object->value.svalue->vlen) {
+		s = (myself->value.svalue->vlen < argumentList->object->value.svalue->vlen) ? -1 : 1;
+	}
 	argumentList->object->info.sticky = sticky;
 	//implementations can differ, only the sign matters -1 0 +1.
 	c = 0;
@@ -2426,7 +2498,8 @@ ctr_object* ctr_int64_from_string(ctr_object* myself, ctr_argument* argumentList
 
 ctr_object* ctr_int64_to_string(ctr_object* myself, ctr_argument* argumentList) {
 	char* buf = ctr_heap_allocate(21);
-	if (snprintf(buf, 20, "%lld", *((long long*)myself->value.rvalue->ptr)) > 20) {
+	/* 21: the minimum value has 19 digits and a minus sign, with 20 it lost its last digit */
+	if (snprintf(buf, 21, "%lld", *((long long*)myself->value.rvalue->ptr)) > 20) {
 		ctr_error("snprintf failed", 1);
 	}
 	ctr_object* answer = ctr_build_string_from_cstring(buf);
@@ -2434,10 +2507,13 @@ ctr_object* ctr_int64_to_string(ctr_object* myself, ctr_argument* argumentList) 
 	return answer;
 }
 
+/* Int64 is a restricted type (by choice): every operation, also = and the
+ * comparisons, only accepts another Int64 and gives an error for anything
+ * else (also None), to avoid inexact mixing with floating point numbers */
 #define CTR_TYPECHECK_INT64() \
 	ctr_object* other;\
 	other = argumentList->object;\
-	if (other->info.type != CTR_OBJECT_TYPE_OTEX || other->value.rvalue->type != CTR_OBJECT_RESOURCE_INT64) {\
+	if (other->info.type != CTR_OBJECT_TYPE_OTEX || other->value.rvalue == NULL || other->value.rvalue->type != CTR_OBJECT_RESOURCE_INT64) {\
 		ctr_error("Operation restricted to INT64.", 0);\
 		return CtrStdNil;\
 	}\
@@ -2454,6 +2530,11 @@ ctr_object* ctr_int64_divide(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
 	if (otherINT64 == 0) {
 		ctr_error("Division by zero", 0);
+		return CtrStdNil;
+	}
+	/* the minimum value divided by -1 does not fit (and traps on x86) */
+	if (myINT64 == INT64_MIN && otherINT64 == -1) {
+		ctr_error("Integer overflow.", 0);
 		return CtrStdNil;
 	}
 	int64_t resultINT64 = myINT64 / otherINT64;
@@ -2474,7 +2555,8 @@ ctr_object* ctr_int64_modulo(ctr_object* myself, ctr_argument* argumentList) {
 		ctr_error("Division by zero", 0);
 		return CtrStdNil;
 	}
-	int64_t resultINT64 = myINT64 % otherINT64;
+	/* x % -1 is always 0, but INT64_MIN % -1 traps on x86 */
+	int64_t resultINT64 = (otherINT64 == -1) ? 0 : myINT64 % otherINT64;
 	ctr_object* result = ctr_int64_new(CtrStdINT64, NULL);
 	*((int64_t*)result->value.rvalue->ptr) = resultINT64;
 	return result;
@@ -2492,6 +2574,10 @@ ctr_object* ctr_int64_div(ctr_object* myself, ctr_argument* argumentList) {
 		ctr_error("Division by zero", 0);
 		return CtrStdNil;
 	}
+	if (myINT64 == INT64_MIN && otherINT64 == -1) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
 	*((int64_t*)myself->value.rvalue->ptr) /= otherINT64;
 	return myself;
 }
@@ -2504,7 +2590,11 @@ ctr_object* ctr_int64_div(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_int64_multiply(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
-	int64_t resultINT64 = myINT64 * otherINT64;
+	int64_t resultINT64;
+	if (__builtin_mul_overflow(myINT64, otherINT64, &resultINT64)) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
 	ctr_object* result = ctr_int64_new(CtrStdINT64, NULL);
 	*((int64_t*)result->value.rvalue->ptr) = resultINT64;
 	return result;
@@ -2518,7 +2608,12 @@ ctr_object* ctr_int64_multiply(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_int64_mul(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
-	*((int64_t*)myself->value.rvalue->ptr) *= otherINT64;
+	int64_t resultINT64;
+	if (__builtin_mul_overflow(myINT64, otherINT64, &resultINT64)) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
+	*((int64_t*)myself->value.rvalue->ptr) = resultINT64;
 	return myself;
 }
 
@@ -2530,7 +2625,11 @@ ctr_object* ctr_int64_mul(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_int64_add(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
-	int64_t resultINT64 = myINT64 + otherINT64;
+	int64_t resultINT64;
+	if (__builtin_add_overflow(myINT64, otherINT64, &resultINT64)) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
 	ctr_object* result = ctr_int64_new(CtrStdINT64, NULL);
 	*((int64_t*)result->value.rvalue->ptr) = resultINT64;
 	return result;
@@ -2544,7 +2643,12 @@ ctr_object* ctr_int64_add(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_int64_inc(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
-	*((int64_t*)myself->value.rvalue->ptr) += otherINT64;
+	int64_t resultINT64;
+	if (__builtin_add_overflow(myINT64, otherINT64, &resultINT64)) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
+	*((int64_t*)myself->value.rvalue->ptr) = resultINT64;
 	return myself;
 }
 
@@ -2556,7 +2660,11 @@ ctr_object* ctr_int64_inc(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_int64_minus(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
-	int64_t resultINT64 = myINT64 - otherINT64;
+	int64_t resultINT64;
+	if (__builtin_sub_overflow(myINT64, otherINT64, &resultINT64)) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
 	ctr_object* result = ctr_int64_new(CtrStdINT64, NULL);
 	*((int64_t*)result->value.rvalue->ptr) = resultINT64;
 	return result;
@@ -2570,7 +2678,12 @@ ctr_object* ctr_int64_minus(ctr_object* myself, ctr_argument* argumentList) {
  */
 ctr_object* ctr_int64_dec(ctr_object* myself, ctr_argument* argumentList) {
 	CTR_TYPECHECK_INT64();
-	*((int64_t*)myself->value.rvalue->ptr) -= otherINT64;
+	int64_t resultINT64;
+	if (__builtin_sub_overflow(myINT64, otherINT64, &resultINT64)) {
+		ctr_error("Integer overflow.", 0);
+		return CtrStdNil;
+	}
+	*((int64_t*)myself->value.rvalue->ptr) = resultINT64;
 	return myself;
 }
 
@@ -2660,7 +2773,7 @@ int ctr_internal_parsenum(char *str, int base, double_t* ret) {
 		if (isdigit((unsigned char)*str)) {
 			digit = *str - '0';
 		} else if (isalpha((unsigned char)*str)) {
-			digit = tolower(*str) - 'a' + 10;
+			digit = tolower((unsigned char)*str) - 'a' + 10;
 		} else {
 			break;
 		}
@@ -2677,7 +2790,7 @@ int ctr_internal_parsenum(char *str, int base, double_t* ret) {
 			if (isdigit((unsigned char)*str)) {
 				digit = *str - '0';
 			} else if (isalpha((unsigned char)*str)) {
-				digit = tolower(*str) - 'a' + 10;
+				digit = tolower((unsigned char)*str) - 'a' + 10;
 			} else {
 				break;
 			}
@@ -2820,7 +2933,7 @@ ctr_object* ctr_format_apply_to_general(ctr_object* myself, ctr_argument* argume
 	char kind = 0;
 	if (value->info.type == CTR_OBJECT_TYPE_OTSTRING) {
 		kind = 's';
-	} else if (value->info.type == CTR_OBJECT_TYPE_OTEX && value->value.rvalue->type == CTR_OBJECT_RESOURCE_INT64) {
+	} else if (value->info.type == CTR_OBJECT_TYPE_OTEX && value->value.rvalue && value->value.rvalue->type == CTR_OBJECT_RESOURCE_INT64) {
 		kind = 'I';
 	} else if (value->info.type == CTR_OBJECT_TYPE_OTNUMBER) {
 		kind = cast ? 'i' : 'f';
@@ -2837,11 +2950,12 @@ ctr_object* ctr_format_apply_to_general(ctr_object* myself, ctr_argument* argume
 		s = ctr_heap_allocate_cstring(value);
 		n = asprintf(&result, format_str, s);
 		ctr_heap_free(s);
-	} else if (value->info.type == CTR_OBJECT_TYPE_OTEX && value->value.rvalue->type == CTR_OBJECT_RESOURCE_INT64) {
+	} else if (value->info.type == CTR_OBJECT_TYPE_OTEX && value->value.rvalue && value->value.rvalue->type == CTR_OBJECT_RESOURCE_INT64) {
 		n = asprintf(&result, format_str, (uint64_t) *((uint64_t*)value->value.rvalue->ptr));
 	} else if (value->info.type == CTR_OBJECT_TYPE_OTNUMBER)  {
 		if (cast == 1) {
 			// cast to int (to print octals or decimals for instance %o/%d etc..)
+			/* limitation: a number outside the int range gives a wrong result */
 			n = asprintf(&result, format_str, (int) value->value.nvalue);
 		} else {
 			n = asprintf(&result, format_str, (double) value->value.nvalue);

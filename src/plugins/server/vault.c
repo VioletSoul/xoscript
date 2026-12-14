@@ -79,6 +79,8 @@ unsigned int base64_decode(const char *in, unsigned int inlen, unsigned char *ou
 		unsigned char sextet[4];
 		for (int k = 0; k < 4; ++k) {
 			if (in[i + k] == BASE64_PAD) {
+				// padding only at the end: in the last group, position 3 and 4
+				if (i + 4 != inlen || k < 2) return 0;
 				sextet[k] = 0;
 			} else {
 				unsigned char v = base64de[(unsigned char)in[i + k]];
@@ -86,6 +88,7 @@ unsigned int base64_decode(const char *in, unsigned int inlen, unsigned char *ou
 				sextet[k] = v;
 			}
 		}
+		if (in[i + 2] == BASE64_PAD && in[i + 3] != BASE64_PAD) return 0; // "x=" followed by data
 		out[j++] = (sextet[0] << 2) | (sextet[1] >> 4);
 		if (in[i + 2] != BASE64_PAD) {
 			out[j++] = ((sextet[1] & 0xF) << 4) | (sextet[2] >> 2);
@@ -630,7 +633,8 @@ ctr_object* ctr_server_vault_token_set(ctr_object* myself, ctr_argument* argumen
  * @test683 
  */
 ctr_object* ctr_file_checksum(ctr_object* myself, ctr_argument* argumentList) {
-	ctr_object* path = ctr_internal_object_property(myself, "path", NULL);
+	/* find_property gives NULL when missing (like on the File prototype) */
+	ctr_object* path = ctr_internal_object_find_property(myself, ctr_build_string_from_cstring( "path" ), 0);
 	uint8_t hash[32];
 	if (path == NULL) return CtrStdNil;
 	char* pathstr = ctr_heap_allocate_cstring( path );
